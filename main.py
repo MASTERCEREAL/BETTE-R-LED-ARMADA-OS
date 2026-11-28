@@ -68,6 +68,10 @@ RAIN_PEAK = 0.08             # brightest a drop gets (8%)
 RAIN_DROPS_PER_SEC = 3.2     # average new drops per stick per second
 RAIN_FADE = 0.55             # seconds for a drop to fade out
 RAIN_FPS = 30
+# BLOOD MODE: slower, softer drops that swell up and fade away.
+BLOOD_DROPS_PER_SEC = 1.4
+BLOOD_FADE = 2.2             # seconds for a drop to fade out
+BLOOD_RISE = 0.5             # seconds for a drop to swell up
 # Home screen light (Rain Mode off): BETT-R LED drives the sticks instead of Armada.
 HOME_BRIGHTNESS = 0.05       # 5%, like a new game color
 HOME_HUE = 30                # default home color
@@ -1406,6 +1410,8 @@ class Plugin:
     profiles_enabled = False  # per-game colors
     show_debug = False        # show the Status (debug) section in the menu
     rain = False              # LED Rain Mode on the home screen
+    blood = False             # BLOOD MODE: red raindrops instead of white
+    battery_rain = False      # Battery Mode: raindrop color shows the battery level
     home_on = True            # home screen light on (Rain Mode off); off = dark
     home_hue = HOME_HUE       # home screen color
     profiles = {}             # app_id -> {name, hue, brightness, color}
@@ -1451,6 +1457,8 @@ class Plugin:
                 "profiles": self.profiles,
                 "show_debug": self.show_debug,
                 "rain": self.rain,
+                "blood": self.blood,
+                "battery_rain": self.battery_rain,
                 "home_on": self.home_on,
                 "home_hue": self.home_hue,
             }, f, indent=2)
@@ -1458,6 +1466,28 @@ class Plugin:
     def _charging(self):
         # "Full" while still plugged in counts too (it shows green).
         return bool(self.battery) and _read(os.path.join(self.battery, "status")) in ("Charging", "Full")
+
+    def _battery_pct(self):
+        try:
+            return int(_read(os.path.join(self.battery, "capacity"), "50") or 50)
+        except (TypeError, ValueError):
+            return 50
+
+    def _rain_color(self):
+        """White, red (BLOOD MODE), or by battery level (Battery Mode):
+        over 80% blue, 40-80% green, 10-40% yellow, under 10% red."""
+        if self.blood:
+            return (255, 0, 0)
+        if self.battery_rain and self.battery:
+            pct = self._battery_pct()
+            if pct > 80:
+                return (0, 0, 255)
+            if pct >= 40:
+                return (0, 255, 0)
+            if pct >= 10:
+                return (255, 255, 0)
+            return (255, 0, 0)
+        return (255, 255, 255)
 
     def _charge_color(self):
         """Orange, or red below CHARGE_LOW_PCT, as the color to hand the LED code.
@@ -1526,7 +1556,7 @@ class Plugin:
         # Armada's own color.
         # The LEDs switch off keeps the home screen dark, rain or not.
         if self.rain and self.home_on and not app_id and self.sticks:
-            return ((255, 255, 255), "rain", RAIN_PEAK, "rain")
+            return (self._rain_color(), "rain", RAIN_PEAK, "rain")
         # Rain Mode off, or a game with no color of its own: the home color (or dark
         # when switched off), not Armada's. Games never hand back to Armada, so Steam
         # briefly losing track of the game (e.g. around sleep) changes nothing.
@@ -1617,19 +1647,32 @@ class Plugin:
                 await self.sticks.fade_to_level(REACT_PEAK * REACT_REST if effect == "react" else want[2])
 
     async def _rain(self, want):
-        """White raindrops: each frame a zone may get a new drop (random strength),
+        """Raindrops, white, red (BLOOD MODE) or by battery (Battery Mode): each frame a zone may get a new drop (random strength),
         and every drop fades out. Runs until the look changes or the charger is
         plugged/unplugged (so the unplug dance can play)."""
         zones = [(side, z) for side in "lr" for z in (1, 2, 3, 4)]
         drops = {k: 0.0 for k in zones}
-        chance = RAIN_DROPS_PER_SEC / 4 / RAIN_FPS   # per zone per frame
-        decay = 0.02 ** (1 / (RAIN_FADE * RAIN_FPS))  # ~fully faded after RAIN_FADE
+        blood = self.blood
+        rate, fade, rise = ((BLOOD_DROPS_PER_SEC, BLOOD_FADE, BLOOD_RISE) if blood
+                            else (RAIN_DROPS_PER_SEC, RAIN_FADE, 0))
+        chance = rate / 4 / RAIN_FPS             # per zone per frame
+        decay = 0.02 ** (1 / (fade * RAIN_FPS))  # ~fully faded after `fade`
+        step = 1 / (rise * RAIN_FPS) if rise else 1.0
+        peaks = {k: 0.0 for k in zones}          # strength a swelling drop is heading for
         plugged_at_start = self._charging()
-        self.sticks.set_color((255, 255, 255))
+        self.sticks.set_color(want[0])
         while self._desired() == want and self._charging() == plugged_at_start:
             for k in zones:
-                if drops[k] < 0.15 and random.random() < chance:
-                    drops[k] = random.uniform(0.55, 1.0)
+                if peaks[k]:
+                    drops[k] = min(peaks[k], drops[k] + step)
+                    if drops[k] >= peaks[k]:
+                        peaks[k] = 0.0
+                elif drops[k] < 0.15 and random.random() < chance:
+                    peak = random.uniform(0.55, 1.0)
+                    if rise:
+                        peaks[k] = peak
+                    else:
+                        drops[k] = peak
                 else:
                     drops[k] = drops[k] * decay if drops[k] > 0.01 else 0.0
             # Drops look natural with a quick perceived fade: shape them on the eye's curve.
@@ -1903,6 +1946,8 @@ class Plugin:
             "app_id": self.app_id,
             "show_debug": self.show_debug,
             "rain": self.rain,
+            "blood": self.blood,
+            "battery_rain": self.battery_rain,
             "home_on": self.home_on,
             "home_hue": self.home_hue,
             "version": plugin_version(),
@@ -1927,6 +1972,23 @@ class Plugin:
         self._save_settings()
         self._poke()
         return self.rain
+
+    async def set_blood(self, enabled: bool):
+        """BLOOD MODE and Battery Mode can't both be on: turning one on turns the other off."""
+        self.blood = bool(enabled)
+        if self.blood:
+            self.battery_rain = False
+        self._save_settings()
+        self._poke()
+        return {"blood": self.blood, "battery_rain": self.battery_rain}
+
+    async def set_battery_rain(self, enabled: bool):
+        self.battery_rain = bool(enabled)
+        if self.battery_rain:
+            self.blood = False
+        self._save_settings()
+        self._poke()
+        return {"blood": self.blood, "battery_rain": self.battery_rain}
 
     async def set_show_debug(self, show: bool):
         self.show_debug = bool(show)
@@ -2009,8 +2071,13 @@ class Plugin:
         self.enabled = bool(s.get("enabled", False))
         self.profiles_enabled = bool(s.get("profiles_enabled", False))
         self.profiles = s.get("profiles", {}) or {}
+        # LED React and Ambilight are one toggle now: a game with either gets both.
+        for prof in self.profiles.values():
+            prof["react"] = prof["ambi"] = bool(prof.get("react") or prof.get("ambi"))
         self.show_debug = bool(s.get("show_debug", False))
         self.rain = bool(s.get("rain", False))
+        self.blood = bool(s.get("blood", False))
+        self.battery_rain = bool(s.get("battery_rain", False)) and not self.blood
         self.home_on = bool(s.get("home_on", True))
         try:
             self.home_hue = int(s.get("home_hue", HOME_HUE)) % 360

@@ -5,11 +5,12 @@ A [Decky Loader](https://decky.xyz) plugin for Armada OS (tested on the Retroid 
 
 ## Features
 - **LEDs** master switch and **Home color** for the home screen (and games without their own color)
-- **LED Rain Mode**: white raindrops on the home screen
+- **LED Rain Mode**: raindrops on the home screen
+  - **BLOOD MODE**: slow red drops, easier on the eyes at night
+  - **Battery Mode**: drop color shows the battery: blue over 80%, green 40-80%, yellow 10-40%, red under 10%
 - **Breathe while charging**: orange breath while plugged in, red below 10%; a white dance when unplugged
 - **Per-game LED colors** with color and brightness, saved automatically for the running game
-- **LED React**: the sticks pulse and flash with the game's sound, each stick following its own side
-- **Ambilight**: each stick follows the main color on its half of the screen
+- **LED React**: each stick follows the main color on its half of the screen and pulses with the game's sound
 - Lights stay dark while the device sleeps (or show the charging color while plugged in)
 
 Leave Armada Control's own LEDs switched off; BETT-R LED drives the lights itself.

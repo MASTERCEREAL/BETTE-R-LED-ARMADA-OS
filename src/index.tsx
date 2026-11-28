@@ -29,6 +29,8 @@ interface Settings {
   app_id: string;
   show_debug?: boolean;
   rain?: boolean;
+  blood?: boolean;
+  battery_rain?: boolean;
   home_on?: boolean;
   home_hue?: number;
   version?: string;
@@ -51,6 +53,9 @@ const saveProfile = callable<
 const deleteProfile = callable<[appId: string], Record<string, Profile>>("delete_profile");
 const setHome = callable<[on: boolean, hue: number], { home_on: boolean; home_hue: number }>("set_home");
 const setRain = callable<[enabled: boolean], boolean>("set_rain");
+type RainLook = { blood: boolean; battery_rain: boolean };
+const setBlood = callable<[enabled: boolean], RainLook>("set_blood");
+const setBatteryRain = callable<[enabled: boolean], RainLook>("set_battery_rain");
 const setShowDebug = callable<[show: boolean], boolean>("set_show_debug");
 const deleteAllProfiles = callable<[], Record<string, Profile>>("delete_all_profiles");
 interface Status {
@@ -105,18 +110,16 @@ function Content() {
     game: Game | null;
     hue: number;
     brightness: number;
-    react: boolean;
-    ambi: boolean;
+    react: boolean; // LED React: screen color + sound
     unset: boolean; // no color picked yet for this game: the sticks blink white
   }>({
     game: null,
     hue: 30,
     brightness: DEFAULT_BRIGHTNESS,
     react: false,
-    ambi: false,
     unset: false,
   });
-  const { game, hue, brightness, react, ambi, unset } = editor;
+  const { game, hue, brightness, react, unset } = editor;
   const saveTimer = useRef<number>();
   const [status, setStatus] = useState<Status | null>(null);
   const profilesRef = useRef<Record<string, Profile>>({});
@@ -131,7 +134,6 @@ function Content() {
       hue: (g && profiles[g.id]?.hue) ?? 30,
       brightness: (g && profiles[g.id]?.brightness) ?? DEFAULT_BRIGHTNESS,
       react: !!(g && profiles[g.id]?.react),
-      ambi: !!(g && profiles[g.id]?.ambi),
       unset: !!g && !(g.id in profiles),
     });
 
@@ -179,10 +181,10 @@ function Content() {
       endPreview();
       return;
     }
-    setPreview(color, level, react, ambi, unset);
-    const id = window.setInterval(() => setPreview(color, level, react, ambi, unset), 4000);
+    setPreview(color, level, react, react, unset);
+    const id = window.setInterval(() => setPreview(color, level, react, react, unset), 4000);
     return () => window.clearInterval(id);
-  }, [editing, color.join(","), level, react, ambi, unset]);
+  }, [editing, color.join(","), level, react, unset]);
 
   const statusView = status && (
 
@@ -223,12 +225,12 @@ function Content() {
   const hasProfile = !!game && game.id in settings.profiles;
 
   // Slider changes save automatically (debounced) for the running game.
-  const update = (h: number, b: number, r: boolean = react, a: boolean = ambi) => {
-    setEditor({ game, hue: h, brightness: b, react: r, ambi: a, unset: false });
+  const update = (h: number, b: number, r: boolean = react) => {
+    setEditor({ game, hue: h, brightness: b, react: r, unset: false });
     if (!game) return;
     window.clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(async () => {
-      const profiles = await saveProfile(game.id, game.name, h, b, hsvToRgb(h, 1), r, a);
+      const profiles = await saveProfile(game.id, game.name, h, b, hsvToRgb(h, 1), r, r);
       setSettings((s) => s && { ...s, profiles });
     }, 400);
   };
@@ -284,7 +286,7 @@ function Content() {
         <PanelSectionRow>
           <ToggleField
             label="LED Rain Mode"
-            description="White raindrops on the sticks on the home screen (no game running)"
+            description="Raindrops on the sticks on the home screen (no game running)"
             checked={!!settings.rain}
             onChange={async (v) => {
               const rain = await setRain(v);
@@ -292,6 +294,32 @@ function Content() {
             }}
           />
         </PanelSectionRow>
+        {settings.rain && (
+          <PanelSectionRow>
+            <ToggleField
+              label="BLOOD MODE"
+              description="Red raindrops instead of white, better for night"
+              checked={!!settings.blood}
+              onChange={async (v) => {
+                const look = await setBlood(v);
+                setSettings((s) => s && { ...s, ...look });
+              }}
+            />
+          </PanelSectionRow>
+        )}
+        {settings.rain && (
+          <PanelSectionRow>
+            <ToggleField
+              label="Battery Mode"
+              description="Drop color shows battery: blue over 80%, green 40-80%, yellow 10-40%, red under 10%"
+              checked={!!settings.battery_rain}
+              onChange={async (v) => {
+                const look = await setBatteryRain(v);
+                setSettings((s) => s && { ...s, ...look });
+              }}
+            />
+          </PanelSectionRow>
+        )}
         <PanelSectionRow>
           <ToggleField
             label="Per-game LED colors"
@@ -322,7 +350,7 @@ function Content() {
                   </div>
                 </div>
               </PanelSectionRow>
-              {!ambi && (
+              {!react && (
                 <>
                   <PanelSectionRow>
                     <div style={{ height: 24, borderRadius: 4, background: unset ? "#fff" : `rgb(${hsvToRgb(hue, 1).join(",")})` }} />
@@ -330,34 +358,24 @@ function Content() {
                   <PanelSectionRow>
                     <SliderField label="Color" value={hue} min={0} max={355} step={5} onChange={(h) => update(h, brightness)} />
                   </PanelSectionRow>
+                  <PanelSectionRow>
+                    <SliderField
+                      label="Brightness"
+                      value={brightness}
+                      min={1}
+                      max={100}
+                      step={1}
+                      onChange={(b) => update(hue, b)}
+                    />
+                  </PanelSectionRow>
                 </>
-              )}
-              {!react && (
-                <PanelSectionRow>
-                  <SliderField
-                    label="Brightness"
-                    value={brightness}
-                    min={1}
-                    max={100}
-                    step={1}
-                    onChange={(b) => update(hue, b)}
-                  />
-                </PanelSectionRow>
               )}
               <PanelSectionRow>
                 <ToggleField
                   label="LED React"
-                  description="Pulses with the game's sound and flashes on hits (up to 12%); each stick follows its own side"
+                  description="Takes its color from the screen and pulses with the game's sound; each stick follows its own side"
                   checked={react}
                   onChange={(r) => update(hue, brightness, r)}
-                />
-              </PanelSectionRow>
-              <PanelSectionRow>
-                <ToggleField
-                  label="Ambilight"
-                  description="Uses the main color on screen instead of your color; each stick follows its side of the screen"
-                  checked={ambi}
-                  onChange={(a) => update(hue, brightness, react, a)}
                 />
               </PanelSectionRow>
               {hasProfile && (
