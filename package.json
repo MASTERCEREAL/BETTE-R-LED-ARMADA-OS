@@ -1,6 +1,6 @@
 {
   "name": "bettr-led",
-  "version": "1.19.0",
+  "version": "1.20.0",
   "description": "Breathes the LEDs orange while charging and sets per-game LED colors. Built by ILLMENTALITYAPPS.",
   "author": "ILLMENTALITYAPPS",
   "type": "module",

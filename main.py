@@ -53,12 +53,15 @@ REACT_CHUNK = REACT_RATE // 50  # samples per side per update (20ms pieces, 50 u
 REACT_MAX_BACKLOG = 3        # if more pieces than this are waiting, skip to the newest
 REACT_MAX_UPDATES = 40       # LED writes per second cap in LED React (eases the LED chip's bus)
 # Ambilight: the sticks take the main color shown on screen (left stick = left half,
-# right stick = right half). Screenshots come from gamescope itself (gamescopectl), the
-# method Armada's own ambilight used safely; ffmpeg shrinks each to a tiny image.
-AMBI_FAST = 0.5              # seconds between screenshots while the screen's colors change
+# right stick = right half). No screenshots: ambi_stream.py reads gamescope's PipeWire
+# video stream, asking gamescope for a tiny copy of the screen and pausing the stream
+# between frames, so gamescope only paints a frame when one is wanted.
+AMBI_FAST = 0.5              # seconds between frames while the screen's colors change
 AMBI_SLOW = 2.0              # ...stretching up to this while they stay the same (saves power)
 AMBI_SAME = 24               # color change (0-255 per channel) that counts as "the same"
-AMBI_W, AMBI_H = 32, 18      # size the screenshot is shrunk to before picking a color
+AMBI_W, AMBI_H = 32, 18      # size of the frame a color is picked from
+AMBI_HELPER = "ambi_stream.py"
+PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 AMBI_GLIDE = 0.12            # how far the LED color moves toward the screen color per frame
 SCREEN = "screen"            # marks "color comes from the screen" in a look
 RUN_USER_DIR = "/run/user"   # where the session user's runtime folder lives
@@ -96,6 +99,9 @@ POLL = 0.5                   # seconds between checks while idle / solid (how fa
 PREVIEW_TIMEOUT = 10.0       # preview ends this long after the menu stops refreshing it
 GAME_MODE_TIMEOUT = 15.0     # no check-in from the Steam UI for this long = left game mode
 CLOSING_HOLD = 4.0           # after a game quits, ignore it for this long (Steam may still list it)
+LAUNCH_HOLD = 60.0           # after a game starts, no Ambilight for this long: gamescope crashed
+                             # (froze the screen) when asked for a frame while a game's window was
+                             # still appearing; the game's own color shows meanwhile
 RESTORE_CHECKS = 5           # after handing back, re-check this many times (1s apart)
 
 # Armada OS stick lights (Retroid / AYN): 4 zones per stick, each zone a separate
@@ -317,56 +323,6 @@ def dominant_color(px, x0, x1):
     return tuple(c * 255 / m for c in col)
 
 
-def _screen_sizes():
-    """Likely (width, height) of gamescope's output, from the display's modes,
-    landscape first."""
-    sizes = []
-    for d in sorted(glob.glob("/sys/class/drm/card*-*")):
-        if _read(os.path.join(d, "status")) != "connected":
-            continue
-        m = re.match(r"(\d+)x(\d+)", _read(os.path.join(d, "modes")))
-        if m:
-            w, h = int(m.group(1)), int(m.group(2))
-            for size in ((max(w, h), min(w, h)), (min(w, h), max(w, h))):
-                if size not in sizes:
-                    sizes.append(size)
-    return sizes
-
-
-def nv12_to_tiny(data, sizes):
-    """A raw NV12 frame from gamescope (no PNG) shrunk to AMBI_W x AMBI_H rgb24 by
-    reading a few pixels per cell, or None if its layout isn't one we can be sure of
-    (then the PNG way is used instead). Only exact size matches are trusted, so a
-    padded or unexpected layout can't produce wrong colors."""
-    n = len(data)
-    for w, h in sizes:
-        for align in (1, 16, 32, 64, 128, 256, 512):
-            pitch = -(-w // align) * align
-            if pitch * h + pitch * ((h + 1) // 2) == n:
-                break
-        else:
-            continue
-        uv0 = pitch * h
-        out = bytearray()
-        for cy in range(AMBI_H):
-            for cx in range(AMBI_W):
-                r = g = b = 0.0
-                for sy in (0.25, 0.75):
-                    for sx in (0.25, 0.75):
-                        x = int((cx + sx) * w / AMBI_W)
-                        y = int((cy + sy) * h / AMBI_H)
-                        yy = data[y * pitch + x]
-                        c = uv0 + (y // 2) * pitch + (x // 2) * 2
-                        u, v = data[c] - 128, data[c + 1] - 128
-                        yv = 1.164 * (yy - 16)  # BT.709, limited range
-                        r += yv + 1.793 * v
-                        g += yv - 0.213 * u - 0.533 * v
-                        b += yv + 2.112 * u
-                out += bytes(max(0, min(255, round(c / 4))) for c in (r, g, b))
-        return bytes(out)
-    return None
-
-
 def _stop_proc(proc):
     if proc.returncode is None:
         try:
@@ -375,18 +331,62 @@ def _stop_proc(proc):
             pass
 
 
+async def _run_out(cmd, env, as_user, timeout=3):
+    """A short command's output as the session user ("" if it fails)."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, env=env, cwd="/", **as_user)
+    except OSError:
+        return ""
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout)
+    except asyncio.TimeoutError:
+        _stop_proc(proc)
+        return ""
+    return out.decode(errors="replace")
+
+
+async def wpctl_video(env, as_user):
+    """(gamescope's video stream found: True/False/None if unknown, names of other
+    streams reading video) from wpctl, the PipeWire tool Armada ships (no pw-dump/pw-cli)."""
+    text = await _run_out(["wpctl", "status"], env, as_user)
+    a, b = text.find("\nVideo"), text.find("\nSettings")
+    if a < 0:
+        return None, []
+    block = text[a:b if b > a else len(text)]
+    src = block[block.find("Sources:"):block.find("Filters:")] if "Sources:" in block else ""
+    found = False
+    for sid in re.findall(r"(\d+)\.", src):
+        if re.search(r'node\.name = "gamescope"', await _run_out(["wpctl", "inspect", sid], env, as_user)):
+            found = True
+            break
+    others = []
+    if "Streams:" in block:
+        for name in re.findall(r"^\s*\d+\.\s+(\S.*?)\s*$", block[block.find("Streams:"):], re.M):
+            if not re.match(r"(in|out)put_|monitor_", name) and "bettr-led-ambilight" not in name:
+                others.append(name)
+    return found, others
+
+
 class ScreenSampler:
-    """Takes a few screenshots a second through gamescope and keeps each stick's
-    target color. Screenshots are shrunk, read for a color and deleted at once."""
+    """Keeps each stick's target color from gamescope's PipeWire video stream, read by
+    ambi_stream.py (run as the session user with the system python3). gamescope paints a
+    tiny copy of the screen only when a frame is asked for; nothing is saved. If the stream
+    can't be read, there's no other way in: the game's own color shows instead."""
+
+    ERRORS = {2: "no libpipewire for the screen stream",
+              3: "gamescope's screen stream not found",
+              4: "screen stream stopped (gamescope restarted?)"}
 
     def __init__(self):
         self.task = None
+        self.proc = None
         self.source = ""
         self.error = ""
+        self.frames = 0
         self.target = [(255, 255, 255), (255, 255, 255)]
         self.current = [[255.0, 255.0, 255.0], [255.0, 255.0, 255.0]]
-        self.raw_ok = None   # gamescope can give raw frames (None = not tried yet)
-        self.sizes = None
 
     def running(self):
         return self.task is not None and not self.task.done()
@@ -403,6 +403,7 @@ class ScreenSampler:
             except (asyncio.CancelledError, Exception):
                 pass
             self.task = None
+        await self._finish()
 
     def colors(self):
         """Each stick's color, gliding smoothly toward the latest screen color."""
@@ -410,92 +411,89 @@ class ScreenSampler:
             self.current[i] = [c + AMBI_GLIDE * (t - c) for c, t in zip(self.current[i], self.target[i])]
         return [tuple(c) for c in self.current]
 
-    @staticmethod
-    def _display(runtime):
-        try:
-            names = sorted(os.listdir(runtime))
-        except OSError:
-            names = []
-        for n in names:
-            if re.fullmatch(r"gamescope-\d+", n):
-                return n
-        return "gamescope-0"
-
     async def _run(self):
         uid, gid, home = AudioMeter._session_user()
-        runtime = os.path.join(RUN_USER_DIR, str(uid))
-        # /run/user/<uid> is in memory (tmpfs), so screenshots never touch storage.
-        shot = os.path.join(runtime, ".bettr-led-screen.png")
-        raw = os.path.join(runtime, ".bettr-led-screen.nv12.bin")
+        env = {k: v for k, v in os.environ.items() if k not in ("LD_LIBRARY_PATH", "PYTHONPATH", "PYTHONHOME")}
+        env.update({"XDG_RUNTIME_DIR": os.path.join(RUN_USER_DIR, str(uid)), "HOME": home})
         as_user = {}
         if os.getuid() == 0 and uid != 0:
             as_user = {"user": uid, "group": gid, "extra_groups": []}
-        gap = AMBI_FAST
+        python = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else (shutil.which("python3") or "python3")
+        helper = os.path.join(PLUGIN_DIR, AMBI_HELPER)
+        retry = 5.0
         while True:
-            began = time.monotonic()
-            before = list(self.target)
+            busy = await self._stream_busy(env, as_user)
+            if busy:
+                self.source, self.error = "", busy
+                await asyncio.sleep(10)
+                continue
+            worked = False
             try:
-                await self._capture(runtime, shot, raw, home, as_user)
-                self.error = ""
+                self.proc = await asyncio.create_subprocess_exec(
+                    python, "-I", "-S", helper, stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+                    env=env, cwd="/", start_new_session=True, **as_user)
+                if await asyncio.wait_for(self.proc.stdout.readexactly(1), 8) != b"R":
+                    raise RuntimeError("bad reply")
+                gap = AMBI_FAST
+                while True:
+                    began = time.monotonic()
+                    before = list(self.target)
+                    self.proc.stdin.write(b"f")
+                    await self.proc.stdin.drain()
+                    if await asyncio.wait_for(self.proc.stdout.readexactly(1), 6) == b"F":
+                        px = await asyncio.wait_for(self.proc.stdout.readexactly(AMBI_W * AMBI_H * 3), 2)
+                        self._pick(px)
+                        self.frames += 1
+                        worked = True
+                        self.source, self.error = "PipeWire stream", ""
+                    # Same colors as last time: wait longer before the next frame.
+                    same = all(abs(a - b) < AMBI_SAME for t0, t1 in zip(before, self.target) for a, b in zip(t0, t1))
+                    gap = min(AMBI_SLOW, gap * 1.5) if same else AMBI_FAST
+                    await asyncio.sleep(max(0.05, gap - (time.monotonic() - began)))
             except asyncio.CancelledError:
                 raise
-            except FileNotFoundError as e:
-                self.error = f"needs {os.path.basename(str(e.filename or 'gamescopectl/ffmpeg'))}"
-            except Exception as e:
-                self.error = str(e)[:120]
+            except (OSError, ValueError, RuntimeError, asyncio.TimeoutError, asyncio.IncompleteReadError):
+                pass
             finally:
-                for f in (shot, raw):
-                    try:
-                        os.remove(f)
-                    except OSError:
-                        pass
-            # Same colors as last time: wait longer before the next screenshot.
-            same = all(abs(a - b) < AMBI_SAME for t0, t1 in zip(before, self.target) for a, b in zip(t0, t1))
-            gap = min(AMBI_SLOW, gap * 1.5) if same else AMBI_FAST
-            await asyncio.sleep(max(0.05, gap - (time.monotonic() - began)))
+                rc = await self._finish()
+            self.source = ""
+            self.error = self.ERRORS.get(rc, f"screen stream reader stopped ({rc})")
+            retry = 5.0 if worked else min(60.0, retry * 2)
+            await asyncio.sleep(retry)
 
-    async def _capture(self, runtime, shot, raw, home, as_user):
-        display = self._display(runtime)
-        env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
-        env.update({"XDG_RUNTIME_DIR": runtime, "WAYLAND_DISPLAY": display,
-                    "GAMESCOPE_WAYLAND_DISPLAY": display, "HOME": home})
-        if self.raw_ok is not False:
-            # Raw frame: gamescope skips the PNG compression and ffmpeg isn't needed.
-            # Older gamescope can't do this; then it's PNG from here on.
-            if self.sizes is None:
-                self.sizes = _screen_sizes()
+    async def _finish(self):
+        """End the reader: closing its input lets it leave PipeWire cleanly; force-stop
+        it only if it hangs. Returns its exit code."""
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return None
+        if proc.returncode is None:
             try:
-                got = await self._shoot(raw, env, as_user, 2 if self.raw_ok else 0.6)
-            except RuntimeError:
-                got = False
-            if got:
-                with open(raw, "rb") as f:
-                    px = nv12_to_tiny(f.read(), self.sizes)
-                if px is not None:
-                    self.raw_ok, self.source = True, "gamescope raw frames"
-                    self._pick(px)
-                    return
-            if self.raw_ok:
-                raise RuntimeError("raw frame never arrived")
-            self.raw_ok = False
-        if not await self._shoot(shot, env, as_user, 2):
-            raise RuntimeError("screenshot never arrived")
-        self.source = "gamescope PNG"
-        ff = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-v", "error", "-i", shot, "-vf", f"scale={AMBI_W}:{AMBI_H}:flags=area",
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "-", stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=env, cwd="/")
-        try:
-            out, _ = await asyncio.wait_for(ff.communicate(), 3)
-        except asyncio.TimeoutError:
-            ff.kill()
-            raise RuntimeError("ffmpeg timed out")
-        except asyncio.CancelledError:
-            _stop_proc(ff)
-            raise
-        if len(out) < AMBI_W * AMBI_H * 3:
-            raise RuntimeError("couldn't read the screenshot")
-        self._pick(out)
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), 1.5)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                _stop_proc(proc)
+                try:
+                    await asyncio.wait_for(proc.wait(), 2)
+                except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                    pass
+        return proc.returncode
+
+    @staticmethod
+    async def _stream_busy(env, as_user):
+        """Why the stream can't be read now ("" if it can): nothing else may be reading
+        gamescope's stream (Steam's game recording or Remote Play share it, and our tiny
+        size would shrink their picture)."""
+        found, others = await wpctl_video(env, as_user)
+        if found is False:
+            return ScreenSampler.ERRORS[3]
+        if others:
+            return f"screen stream in use by {others[0]}"[:120]
+        return ""
 
     def _pick(self, px):
         half = AMBI_W // 2
@@ -503,39 +501,6 @@ class ScreenSampler:
             col = dominant_color(px, x0, x1)
             if col is not None:  # a black screen keeps the last color
                 self.target[i] = col
-
-    async def _shoot(self, shot, env, as_user, wait):
-        """Ask gamescope for a screenshot; True once the file is fully written."""
-        try:
-            os.remove(shot)
-        except OSError:
-            pass
-        proc = await asyncio.create_subprocess_exec(
-            "gamescopectl", "screenshot", shot, stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            env=env, cwd="/", start_new_session=True, **as_user)
-        try:
-            rc = await asyncio.wait_for(proc.wait(), 2)
-        except asyncio.TimeoutError:
-            proc.kill()
-            raise RuntimeError("gamescopectl timed out")
-        except asyncio.CancelledError:
-            _stop_proc(proc)  # Ambilight stopped mid-screenshot: don't leave it running
-            raise
-        if rc:
-            raise RuntimeError(f"gamescopectl failed ({rc})")
-        # gamescope writes the file after the command returns: wait for it to settle.
-        last, deadline = -1, time.monotonic() + wait
-        while time.monotonic() < deadline:
-            try:
-                size = os.path.getsize(shot)
-            except OSError:
-                size = -1
-            if size > 0 and size == last:
-                return True
-            last = size
-            await asyncio.sleep(0.05)
-        return False
 
 
 def react_level(pulse, flash):
@@ -774,40 +739,25 @@ def _any_file(*patterns):
 
 
 async def pipewire_video_check():
-    """What's on the device for reading gamescope's PipeWire video stream (a
-    lighter Ambilight), for the debug info. Checked at most every 30s."""
+    """For the debug info: is gamescope offering its video stream, and can the stream
+    reader (ambi_stream.py) run? Checked at most every 30s."""
     if time.monotonic() - PW_CHECK["at"] < 30:
         return PW_CHECK["text"]
     PW_CHECK["at"] = time.monotonic()
     yes = lambda b: "yes" if b else "no"
-    gst = bool(shutil.which("gst-launch-1.0"))
-    pwsrc = _any_file("/usr/lib*/gstreamer-1.0/libgstpipewire.so", "/usr/lib/*/gstreamer-1.0/libgstpipewire.so")
-    gi = _any_file("/usr/lib*/python3*/site-packages/gi/__init__.py", "/usr/lib/python3/dist-packages/gi/__init__.py")
-    gst_typelib = _any_file("/usr/lib*/girepository-1.0/Gst-1.0.typelib", "/usr/lib/*/girepository-1.0/Gst-1.0.typelib")
+    py = os.path.exists("/usr/bin/python3") or bool(shutil.which("python3"))
     libpw = _any_file("/usr/lib*/libpipewire-0.3.so*", "/usr/lib/*/libpipewire-0.3.so*")
-    # Is gamescope offering its video stream? Ask PipeWire as the session user.
-    stream = "unknown"
+    reader = os.path.exists(os.path.join(PLUGIN_DIR, AMBI_HELPER))
     uid, gid, home = AudioMeter._session_user()
     env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
     env.update({"XDG_RUNTIME_DIR": f"/run/user/{uid}", "HOME": home})
     as_user = {"user": uid, "group": gid, "extra_groups": []} if os.getuid() == 0 and uid != 0 else {}
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "pw-cli", "ls", "Node", stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env=env, cwd="/", **as_user)
-        try:
-            out, _ = await asyncio.wait_for(proc.communicate(), 3)
-            text = out.decode(errors="replace")
-            stream = "found" if re.search(r'node\.name = "gamescope', text) and "Video/Source" in text else "not found"
-        except asyncio.TimeoutError:
-            _stop_proc(proc)
-            stream = "pw-cli timed out"
-    except FileNotFoundError:
-        stream = "no pw-cli"
-    except Exception as e:
-        stream = f"error: {e}"[:60]
-    PW_CHECK["text"] = (f"gamescope stream {stream} · gst-launch {yes(gst)} · pipewiresrc {yes(pwsrc)}"
-                        f" · python gi {yes(gi)}/Gst {yes(gst_typelib)} · libpipewire {yes(libpw)}")
+    found, others = await wpctl_video(env, as_user)
+    stream = {True: "found", False: "not found", None: "unknown (wpctl)"}[found]
+    if others:
+        stream += f", also read by {others[0]}"
+    PW_CHECK["text"] = (f"gamescope stream {stream} · python3 {yes(py)} · libpipewire {yes(libpw)}"
+                        f" · reader {yes(reader)}")
     return PW_CHECK["text"]
 
 
@@ -1427,7 +1377,9 @@ class Plugin:
     last_seen = 0.0           # last check-in from the Steam UI (game mode)
     closed_app = ""           # game that just quit, and until when to ignore it
     closed_until = 0.0
-    clock_offset = None       # wall clock minus monotonic clock, to spot a real suspend
+    launch_app = ""           # game that just started, and until when it gets no Ambilight
+    launch_until = 0.0
+    clock_offset = None      # wall clock minus monotonic clock, to spot a real suspend
     task = None
     changed = None
     snapshot = None           # {led name: state} while BETTR LED has the LEDs
@@ -1537,17 +1489,19 @@ class Plugin:
         in_ui = time.monotonic() - self.last_seen <= GAME_MODE_TIMEOUT
         app_id = self.app_id if in_ui else ""  # a game left over from Steam closing doesn't count
         if app_id and app_id == self.closed_app and time.monotonic() < self.closed_until:
-            app_id = ""  # just quit: no screenshots or audio while it shuts down
+            app_id = ""  # just quit: no Ambilight or audio while it shuts down
+        launching = self._launching(app_id)  # game still starting: no Ambilight yet
         if in_ui and self.preview is not None and time.monotonic() < self.preview_until:
             if self.preview_flash:
                 return ((255, 255, 255), "flash", self.preview_level, "preview")
-            effect = "react" if self.preview_react else ("ambi" if self.preview_ambi else "solid")
-            return (SCREEN if self.preview_ambi else self.preview, effect, self.preview_level, "preview")
+            ambi = self.preview_ambi and not launching
+            effect = "react" if self.preview_react else ("ambi" if ambi else "solid")
+            return (SCREEN if ambi else self.preview, effect, self.preview_level, "preview")
         # A game's own color (or LED React) wins over the charging colors.
         if self.profiles_enabled and app_id in self.profiles:
             p = self.profiles[app_id]
             color, level = self._profile_look(p)
-            if p.get("ambi"):
+            if p.get("ambi") and not launching:
                 return (SCREEN, "react" if p.get("react") else "ambi", level, "game")
             return (color, "react" if p.get("react") else "solid", level, "game")
         if charging:
@@ -1565,6 +1519,10 @@ class Plugin:
             color = (round(r * 255), round(g * 255), round(b * 255))
             return (color, "solid", HOME_BRIGHTNESS if self.home_on else 0.0, "home")
         return None
+
+    def _launching(self, app_id):
+        """True while this game is in its first LAUNCH_HOLD seconds (no Ambilight yet)."""
+        return bool(app_id) and app_id == self.launch_app and time.monotonic() < self.launch_until
 
     @staticmethod
     def _profile_look(p):
@@ -1616,7 +1574,7 @@ class Plugin:
         if hasattr(self.sticks, "recheck_soon"):
             self.sticks.recheck_soon()
         if color == SCREEN:
-            # Fade toward the screen's color (or white until the first screenshot).
+            # Fade toward the screen's color (or white until the first frame).
             if self.screen is None:
                 self.screen = ScreenSampler()
             self.screen.start()
@@ -1923,7 +1881,9 @@ class Plugin:
             "showing": self.showing or "Armada",
             "error": self.last_error,
             "write_check": self._write_check(),
-            "ambi": (f"watching via {self.screen.source}" if self.screen and self.screen.source and self.screen.running() and not self.screen.error
+            "ambi": (f"starts in {round(self.launch_until - time.monotonic())}s (game starting)"
+                     if self._launching(self.app_id) and self.profiles.get(self.app_id, {}).get("ambi")
+                     else f"watching via {self.screen.source} ({self.screen.frames} frames)" if self.screen and self.screen.source and self.screen.running() and not self.screen.error
                      else (self.screen.error if self.screen and self.screen.error else "off")),
             "react": (f"listening via {self.meter.source}" if self.meter and self.meter.source and self.meter.running()
                       else (self.meter.error if self.meter and self.meter.error else "off")),
@@ -2005,6 +1965,12 @@ class Plugin:
         """Called by the Steam UI on game changes and every few seconds as a check-in."""
         app_id = str(app_id or "")
         changed = app_id != self.app_id or time.monotonic() - self.last_seen > GAME_MODE_TIMEOUT
+        if app_id and app_id != self.app_id:
+            # A game just started: hold off Ambilight while its window appears.
+            self.launch_app = app_id
+            self.launch_until = time.monotonic() + LAUNCH_HOLD
+            if self.screen is not None and self.screen.running():
+                await self.screen.stop()  # e.g. straight from another game with Ambilight
         self.app_id = app_id
         self.last_seen = time.monotonic()
         if changed:
@@ -2012,8 +1978,8 @@ class Plugin:
 
     async def game_closing(self, app_id: str):
         """Called the moment Steam says a game quit (before it's gone from the
-        running list). Stop Ambilight screenshots and LED React audio right away:
-        taking screenshots of a game while it shuts down can hang the display."""
+        running list). Stop Ambilight and LED React audio right away:
+        grabbing frames of a game while it shuts down can hang the display."""
         self.closed_app = str(app_id or "")
         self.closed_until = time.monotonic() + CLOSING_HOLD
         if self.screen is not None and self.screen.running():
