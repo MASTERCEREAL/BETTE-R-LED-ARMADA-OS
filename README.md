@@ -1,7 +1,7 @@
 # BETTE-R-LED-ARMADA-OS
 A Better LED Controller alternative with game profiles and LED management control features
 
-A [Decky Loader](https://decky.xyz) plugin for Armada OS (tested on the Retroid Pocket Nova) that takes over the analog-stick RGB LEDs.
+A [Decky Loader](https://decky.xyz) plugin for Armada OS on the Retroid Pocket Nova, Retroid Pocket 5 and Retroid Pocket 6 that takes over the analog-stick RGB LEDs (tested on the Nova).
 
 ## Features
 - **LEDs** master switch and **Home color** for the home screen (and games without their own color)
